@@ -5,21 +5,15 @@ import json
 import asyncio
 import requests
 
-from urllib.parse import urljoin, urldefrag
+from urllib.parse import urljoin, urlsplit, urlunsplit
 from playwright.async_api import async_playwright
 
 BASE_URL = "https://bidusa.otomoto.pl/inventory"
-
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-
 SEEN_FILE = "seen.json"
 
-# Первый запуск новой версии — только обновление базы, без рассылки.
-# После первого успешного запуска поменяем на False.
 BASELINE_ONLY = True
-
-HEADLESS = True
 
 
 def telegram_send(text, photo=None):
@@ -48,42 +42,30 @@ def telegram_send(text, photo=None):
 
 def load_seen():
     try:
-        with open(SEEN_FILE, "r", encoding="utf-8") as file:
-            return set(json.load(file))
+        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            return set(json.load(f))
     except (FileNotFoundError, json.JSONDecodeError):
         return None
 
 
 def save_seen(seen):
-    with open(SEEN_FILE, "w", encoding="utf-8") as file:
-        json.dump(
-            sorted(seen),
-            file,
-            ensure_ascii=False,
-            indent=2
-        )
+    with open(SEEN_FILE, "w", encoding="utf-8") as f:
+        json.dump(sorted(seen), f, ensure_ascii=False, indent=2)
 
 
 async def scroll_to_load(page):
-    print("Scrolling page to load listings...")
-
     previous_height = 0
     stable_rounds = 0
 
-    for _ in range(30):
-        height = await page.evaluate(
-            "document.body.scrollHeight"
-        )
+    for _ in range(40):
+        height = await page.evaluate("document.body.scrollHeight")
 
         await page.evaluate(
             "window.scrollTo(0, document.body.scrollHeight)"
         )
-
         await page.wait_for_timeout(1200)
 
-        new_height = await page.evaluate(
-            "document.body.scrollHeight"
-        )
+        new_height = await page.evaluate("document.body.scrollHeight")
 
         if new_height == previous_height == height:
             stable_rounds += 1
@@ -109,12 +91,9 @@ async def extract_ads(page):
         const ads = {};
 
         for (const a of links) {
-            let card = a.closest('article, li');
+            const link = a.href.split('?')[0].split('#')[0];
 
-            if (!card) {
-                card = a.parentElement;
-            }
-
+            let card = a.closest('article, li') || a.parentElement;
             let parent = card;
 
             for (let i = 0; i < 5 && parent; i++) {
@@ -132,48 +111,29 @@ async def extract_ads(page):
                 parent = parent.parentElement;
             }
 
-            const url = new URL(a.href);
-            url.search = '';
-            url.hash = '';
+            const description = (card.innerText || '').trim();
 
-            const link = url.href;
-
-            let title = (
+            const title = (
                 a.innerText ||
                 a.getAttribute('title') ||
                 a.getAttribute('aria-label') ||
-                ''
+                description.slice(0, 120)
             ).trim();
-
-            const description = (
-                card.innerText || ''
-            ).trim();
-
-            if (!title) {
-                title = description.slice(0, 120);
-            }
 
             const img = card.querySelector('img');
 
-            let image = null;
+            const image = img
+                ? (img.currentSrc || img.src ||
+                   img.getAttribute('data-src') ||
+                   img.getAttribute('data-original'))
+                : null;
 
-            if (img) {
-                image =
-                    img.currentSrc ||
-                    img.src ||
-                    img.getAttribute('data-src') ||
-                    img.getAttribute('data-original');
-            }
-
-            if (
-                title &&
-                link.includes('otмотo.pl') === false
-            ) {
+            if (title && link.startsWith('http')) {
                 ads[link] = {
-                    title: title,
+                    title,
                     text: description,
                     url: link,
-                    image: image
+                    image
                 };
             }
         }
@@ -184,34 +144,27 @@ async def extract_ads(page):
 
 
 async def get_page_numbers(page):
-    numbers = await page.evaluate("""
+    return await page.evaluate("""
     () => {
-        const elements = document.querySelectorAll(
+        const result = [];
+
+        for (const el of document.querySelectorAll(
             'button, [role="button"], a'
-        );
-
-        const found = [];
-
-        for (const el of elements) {
+        )) {
             const text = (el.innerText || '').trim();
 
             if (/^\\d+$/.test(text)) {
-                const number = Number(text);
-
-                if (number >= 1 && number <= 100) {
-                    found.push(number);
-                }
+                const n = Number(text);
+                if (n >= 1 && n <= 100) result.push(n);
             }
         }
 
-        return [...new Set(found)];
+        return [...new Set(result)].sort((a, b) => a - b);
     }
     """)
 
-    return sorted(numbers)
 
-
-async def click_page(page, number):
+async def open_page_number(page, number):
     selectors = [
         f"button:text-is('{number}')",
         f"[role='button']:text-is('{number}')",
@@ -219,15 +172,15 @@ async def click_page(page, number):
     ]
 
     for selector in selectors:
-        locator = page.locator(selector)
-
         try:
-            if await locator.count() > 0:
+            locator = page.locator(selector)
+
+            if await locator.count():
                 await locator.last.click(timeout=8000)
                 await page.wait_for_timeout(2500)
                 return True
         except Exception:
-            continue
+            pass
 
     return False
 
@@ -235,17 +188,13 @@ async def click_page(page, number):
 async def get_all_ads():
     all_ads = {}
 
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(
-            headless=HEADLESS
-        )
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
 
-        context = await browser.new_context(
+        page = await browser.new_page(
             locale="pl-PL",
             viewport={"width": 1440, "height": 1000}
         )
-
-        page = await context.new_page()
 
         print("Opening BidUSA inventory...")
 
@@ -255,9 +204,8 @@ async def get_all_ads():
             timeout=60000
         )
 
-        await page.wait_for_timeout(4000)
+        await page.wait_for_timeout(5000)
 
-        # Пробуем закрыть окно cookies, если оно появилось.
         for name in [
             "Akceptuję",
             "Zaakceptuj wszystkie",
@@ -265,12 +213,9 @@ async def get_all_ads():
         ]:
             try:
                 button = page.get_by_role(
-                    "button",
-                    name=name,
-                    exact=True
+                    "button", name=name, exact=True
                 )
-
-                if await button.count() > 0:
+                if await button.count():
                     await button.first.click(timeout=2000)
                     await page.wait_for_timeout(1000)
                     break
@@ -279,16 +224,16 @@ async def get_all_ads():
 
         page_numbers = await get_page_numbers(page)
 
-        max_page = max(page_numbers) if page_numbers else 1
-
         print(f"Detected page buttons: {page_numbers}")
-        print(f"Pages to check: {max_page}")
+
+        if not page_numbers:
+            page_numbers = [1]
+
+        max_page = max(page_numbers)
 
         for number in range(1, max_page + 1):
             if number > 1:
-                success = await click_page(page, number)
-
-                if not success:
+                if not await open_page_number(page, number):
                     print(f"Could not open page {number}")
                     continue
 
@@ -296,13 +241,11 @@ async def get_all_ads():
 
             await scroll_to_load(page)
 
-            page_ads = await extract_ads(page)
+            ads = await extract_ads(page)
 
-            print(
-                f"Page {number}: {len(page_ads)} ads"
-            )
+            print(f"Page {number}: {len(ads)} ads")
 
-            all_ads.update(page_ads)
+            all_ads.update(ads)
 
         await browser.close()
 
@@ -314,7 +257,7 @@ async def main():
 
     if not all_ads:
         raise RuntimeError(
-            "No listings found. Check the page structure."
+            "No listings found. Site structure may have changed."
         )
 
     print(f"TOTAL LISTINGS FOUND: {len(all_ads)}")
@@ -322,8 +265,7 @@ async def main():
     seen = load_seen()
 
     if seen is None:
-        save_seen(set(all_ads.keys()))
-
+        save_seen(set(all_ads))
         telegram_send(
             "Бот BidUSA обновил базу! 🚗\n"
             f"Запомнил {len(all_ads)} объявлений."
@@ -331,17 +273,15 @@ async def main():
         return
 
     if BASELINE_ONLY:
-        updated = seen.union(all_ads.keys())
-        save_seen(updated)
+        seen.update(all_ads.keys())
+        save_seen(seen)
 
-        print(
-            f"Baseline updated. Saved {len(updated)} listings."
-        )
+        print(f"Baseline saved: {len(seen)} listings")
 
         telegram_send(
-            "База объявлений BidUSA обновлена! 🚗\n"
-            f"Всего запомнено: {len(updated)}.\n"
-            "Старые объявления рассылаться не будут."
+            "База BidUSA обновлена! 🚗\n"
+            f"Всего запомнено: {len(seen)} объявлений.\n"
+            "Повторных уведомлений не будет."
         )
         return
 
@@ -377,4 +317,3 @@ async def main():
 if __name__ == "__main__":
     asyncio.run(main())
 
-    
