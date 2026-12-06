@@ -1,319 +1,169 @@
 
-import os
-import re
-import json
 import asyncio
-import requests
-
-from urllib.parse import urljoin, urlsplit, urlunsplit
+import re
 from playwright.async_api import async_playwright
 
-BASE_URL = "https://bidusa.otomoto.pl/inventory"
-BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-SEEN_FILE = "seen.json"
-
-BASELINE_ONLY = True
-
-
-def telegram_send(text, photo=None):
-    if photo:
-        response = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendPhoto",
-            data={
-                "chat_id": CHAT_ID,
-                "photo": photo,
-                "caption": text[:1024]
-            },
-            timeout=30
-        )
-        response.raise_for_status()
-    else:
-        response = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-            data={
-                "chat_id": CHAT_ID,
-                "text": text[:4096]
-            },
-            timeout=30
-        )
-        response.raise_for_status()
-
-
-def load_seen():
-    try:
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return None
-
-
-def save_seen(seen):
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(sorted(seen), f, ensure_ascii=False, indent=2)
-
-
-async def scroll_to_load(page):
-    previous_height = 0
-    stable_rounds = 0
-
-    for _ in range(40):
-        height = await page.evaluate("document.body.scrollHeight")
-
-        await page.evaluate(
-            "window.scrollTo(0, document.body.scrollHeight)"
-        )
-        await page.wait_for_timeout(1200)
-
-        new_height = await page.evaluate("document.body.scrollHeight")
-
-        if new_height == previous_height == height:
-            stable_rounds += 1
-        else:
-            stable_rounds = 0
-
-        previous_height = new_height
-
-        if stable_rounds >= 3:
-            break
-
-    await page.evaluate("window.scrollTo(0, 0)")
-    await page.wait_for_timeout(500)
-
-
-async def extract_ads(page):
-    return await page.evaluate("""
-    () => {
-        const links = document.querySelectorAll(
-            'a[href*="/oferta/"], a[href*="/ogloszenie/"]'
-        );
-
-        const ads = {};
-
-        for (const a of links) {
-            const link = a.href.split('?')[0].split('#')[0];
-
-            let card = a.closest('article, li') || a.parentElement;
-            let parent = card;
-
-            for (let i = 0; i < 5 && parent; i++) {
-                const text = (parent.innerText || '').trim();
-
-                if (
-                    text.length > 40 &&
-                    text.length < 2000 &&
-                    (text.includes('PLN') || text.includes('zł'))
-                ) {
-                    card = parent;
-                    break;
-                }
-
-                parent = parent.parentElement;
-            }
-
-            const description = (card.innerText || '').trim();
-
-            const title = (
-                a.innerText ||
-                a.getAttribute('title') ||
-                a.getAttribute('aria-label') ||
-                description.slice(0, 120)
-            ).trim();
-
-            const img = card.querySelector('img');
-
-            const image = img
-                ? (img.currentSrc || img.src ||
-                   img.getAttribute('data-src') ||
-                   img.getAttribute('data-original'))
-                : null;
-
-            if (title && link.startsWith('http')) {
-                ads[link] = {
-                    title,
-                    text: description,
-                    url: link,
-                    image
-                };
-            }
-        }
-
-        return ads;
-    }
-    """)
-
-
-async def get_page_numbers(page):
-    return await page.evaluate("""
-    () => {
-        const result = [];
-
-        for (const el of document.querySelectorAll(
-            'button, [role="button"], a'
-        )) {
-            const text = (el.innerText || '').trim();
-
-            if (/^\\d+$/.test(text)) {
-                const n = Number(text);
-                if (n >= 1 && n <= 100) result.push(n);
-            }
-        }
-
-        return [...new Set(result)].sort((a, b) => a - b);
-    }
-    """)
-
-
-async def open_page_number(page, number):
-    selectors = [
-        f"button:text-is('{number}')",
-        f"[role='button']:text-is('{number}')",
-        f"a:text-is('{number}')"
-    ]
-
-    for selector in selectors:
-        try:
-            locator = page.locator(selector)
-
-            if await locator.count():
-                await locator.last.click(timeout=8000)
-                await page.wait_for_timeout(2500)
-                return True
-        except Exception:
-            pass
-
-    return False
-
-
-async def get_all_ads():
-    all_ads = {}
-
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-
-        page = await browser.new_page(
-            locale="pl-PL",
-            viewport={"width": 1440, "height": 1000}
-        )
-
-        print("Opening BidUSA inventory...")
-
-        await page.goto(
-            BASE_URL,
-            wait_until="domcontentloaded",
-            timeout=60000
-        )
-
-        await page.wait_for_timeout(5000)
-
-        for name in [
-            "Akceptuję",
-            "Zaakceptuj wszystkie",
-            "Accept all"
-        ]:
-            try:
-                button = page.get_by_role(
-                    "button", name=name, exact=True
-                )
-                if await button.count():
-                    await button.first.click(timeout=2000)
-                    await page.wait_for_timeout(1000)
-                    break
-            except Exception:
-                pass
-
-        page_numbers = await get_page_numbers(page)
-
-        print(f"Detected page buttons: {page_numbers}")
-
-        if not page_numbers:
-            page_numbers = [1]
-
-        max_page = max(page_numbers)
-
-        for number in range(1, max_page + 1):
-            if number > 1:
-                if not await open_page_number(page, number):
-                    print(f"Could not open page {number}")
-                    continue
-
-            print(f"Checking page {number}")
-
-            await scroll_to_load(page)
-
-            ads = await extract_ads(page)
-
-            print(f"Page {number}: {len(ads)} ads")
-
-            all_ads.update(ads)
-
-        await browser.close()
-
-    return all_ads
+URL = "https://bidusa.otomoto.pl/inventory"
 
 
 async def main():
-    all_ads = await get_all_ads()
-
-    if not all_ads:
-        raise RuntimeError(
-            "No listings found. Site structure may have changed."
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True,
+            args=["--no-sandbox"]
         )
 
-    print(f"TOTAL LISTINGS FOUND: {len(all_ads)}")
-
-    seen = load_seen()
-
-    if seen is None:
-        save_seen(set(all_ads))
-        telegram_send(
-            "Бот BidUSA обновил базу! 🚗\n"
-            f"Запомнил {len(all_ads)} объявлений."
+        page = await browser.new_page(
+            locale="pl-PL",
+            viewport={"width": 1440, "height": 1000},
+            user_agent=(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/131.0.0.0 Safari/537.36"
+            )
         )
-        return
 
-    if BASELINE_ONLY:
-        seen.update(all_ads.keys())
-        save_seen(seen)
-
-        print(f"Baseline saved: {len(seen)} listings")
-
-        telegram_send(
-            "База BidUSA обновлена! 🚗\n"
-            f"Всего запомнено: {len(seen)} объявлений.\n"
-            "Повторных уведомлений не будет."
+        page.on(
+            "console",
+            lambda msg: print(
+                f"BROWSER CONSOLE [{msg.type}]: {msg.text[:500]}"
+            )
+            if msg.type == "error" else None
         )
-        return
 
-    new_ads = [
-        ad for link, ad in all_ads.items()
-        if link not in seen
-    ]
-
-    print(f"NEW LISTINGS: {len(new_ads)}")
-
-    for ad in new_ads:
-        message = (
-            "🚗 Новое объявление BidUSA!\n\n"
-            f"{ad['title']}\n\n"
-            f"{ad['text'][:600]}\n\n"
-            f"🔗 {ad['url']}"
+        page.on(
+            "pageerror",
+            lambda error: print(f"PAGE ERROR: {error}")
         )
+
+        print("=" * 60)
+        print("BIDUSA DIAGNOSTIC START")
+        print("=" * 60)
 
         try:
-            telegram_send(message, ad["image"])
+            response = await page.goto(
+                URL,
+                wait_until="domcontentloaded",
+                timeout=90000
+            )
+
+            print(
+                "HTTP STATUS:",
+                response.status if response else "No response"
+            )
+
         except Exception as error:
-            print(f"Photo send failed: {error}")
-            telegram_send(message)
+            print("NAVIGATION ERROR:", str(error))
 
-        seen.add(ad["url"])
-        save_seen(seen)
+        await page.wait_for_timeout(12000)
 
-        await asyncio.sleep(1)
+        print("\nCURRENT URL:")
+        print(page.url)
 
-    print("Finished successfully.")
+        print("\nPAGE TITLE:")
+        print(await page.title())
+
+        print("\nPAGE TEXT:")
+        try:
+            body_text = await page.locator("body").inner_text(
+                timeout=10000
+            )
+            print(body_text[:5000])
+        except Exception as error:
+            print("Cannot read page text:", error)
+
+        print("\nPAGE LINKS:")
+
+        links = await page.locator("a[href]").evaluate_all("""
+        elements => elements.map(a => ({
+            text: (a.innerText || a.getAttribute('aria-label') || '')
+                .trim().replace(/\\s+/g, ' ').slice(0, 150),
+            href: a.href
+        }))
+        """)
+
+        print("TOTAL LINKS:", len(links))
+
+        for item in links[:100]:
+            print(
+                "LINK:",
+                item["text"],
+                "|",
+                item["href"]
+            )
+
+        print("\nPOSSIBLE CAR LISTING LINKS:")
+
+        patterns = [
+            r"oferta",
+            r"ogloszenie",
+            r"ad/",
+            r"listing",
+            r"vehicle",
+            r"otomoto"
+        ]
+
+        matches = []
+
+        for item in links:
+            href = item["href"].lower()
+
+            if any(re.search(pattern, href) for pattern in patterns):
+                matches.append(item)
+
+        print("MATCHING LINKS:", len(matches))
+
+        for item in matches[:100]:
+            print(
+                "CAR LINK:",
+                item["text"],
+                "|",
+                item["href"]
+            )
+
+        print("\nPAGINATION ELEMENTS:")
+
+        pagination = await page.locator(
+            "button, [role='button'], nav, [class*='pagination'], "
+            "[class*='Pagination']"
+        ).evaluate_all("""
+        elements => elements.map(el => ({
+            tag: el.tagName,
+            text: (el.innerText || '').trim().slice(0, 200),
+            className: String(el.className || '').slice(0, 200),
+            ariaLabel: el.getAttribute('aria-label')
+        }))
+        """)
+
+        for item in pagination[:80]:
+            print(item)
+
+        print("\nHTML KEYWORDS:")
+
+        html = await page.content()
+
+        for word in [
+            "inventory",
+            "listing",
+            "vehicle",
+            "oferta",
+            "ogloszenie",
+            "__NEXT_DATA__",
+            "application/ld+json"
+        ]:
+            print(
+                word,
+                "FOUND" if word.lower() in html.lower() else "NOT FOUND"
+            )
+
+        print("\nHTML BEGINNING:")
+        print(html[:5000])
+
+        print("\nBIDUSA DIAGNOSTIC FINISHED")
+        print("=" * 60)
+
+        await browser.close()
 
 
 if __name__ == "__main__":
     asyncio.run(main())
-
