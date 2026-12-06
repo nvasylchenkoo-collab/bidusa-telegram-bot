@@ -4,15 +4,13 @@ import json
 import math
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
+from urllib.parse import urlparse, urlencode, urlunparse, parse_qs
 
 BASE_URL = "https://bidusa.otomoto.pl/inventory"
 SEEN_FILE = "seen.json"
 
-# Оставь True на первый запуск, чтобы сохранить все 118 объявлений
-# без отправки старых объявлений в Telegram.
-# После успешного запуска поменяй на False.
-BASELINE_ONLY = True
+# Уведомления включены
+BASELINE_ONLY = False
 
 HEADERS = {
     "User-Agent": (
@@ -93,8 +91,7 @@ def get_page_data(session, page):
             return {
                 "ads": published.get("ads", []),
                 "total": published.get("total", 0),
-                "page_info": published.get("pageInfo", {}),
-                "dealer_total": props.get("numberOfActiveAdverts")
+                "page_info": published.get("pageInfo", {})
             }
 
     raise RuntimeError(f"Страница {page}: объявления в JSON не найдены")
@@ -108,23 +105,20 @@ def get_all_ads():
     limit = first["page_info"].get("limit", 30)
 
     if not total or not limit:
-        raise RuntimeError("Не удалось определить общее количество объявлений")
+        raise RuntimeError("Не удалось определить количество объявлений")
 
     pages = math.ceil(total / limit)
     all_ads = []
     used_ids = set()
 
     print(f"Всего объявлений на сайте: {total}")
-    print(f"Объявлений на странице: {limit}")
     print(f"Страниц для проверки: {pages}")
 
     for page in range(1, pages + 1):
         data = first if page == 1 else get_page_data(session, page)
 
         page_ads = data["ads"]
-        page_info = data["page_info"]
-        offset = page_info.get("offset")
-
+        offset = data["page_info"].get("offset")
         expected_offset = (page - 1) * limit
 
         print(
@@ -134,14 +128,11 @@ def get_all_ads():
 
         if offset is not None and offset != expected_offset:
             raise RuntimeError(
-                f"Страница {page}: ожидался offset {expected_offset}, "
-                f"получен {offset}. Не сохраняю неполный список."
+                f"Неверный offset на странице {page}: {offset}"
             )
 
-        if page > 1 and not page_ads:
-            raise RuntimeError(
-                f"Страница {page} пустая, хотя сайт сообщает {total} объявлений"
-            )
+        if page_ads and page > 1 and not page_ads:
+            raise RuntimeError(f"Страница {page} пустая")
 
         for ad in page_ads:
             ad_id = str(ad.get("id", ""))
@@ -152,11 +143,11 @@ def get_all_ads():
 
     if len(all_ads) < total:
         raise RuntimeError(
-            f"Получено только {len(all_ads)} из {total}. "
-            "Список не будет сохранён."
+            f"Загружено {len(all_ads)} из {total}. "
+            "Проверь загрузку страниц."
         )
 
-    print(f"Всего уникальных объявлений загружено: {len(all_ads)}")
+    print(f"Всего уникальных объявлений: {len(all_ads)}")
     return all_ads
 
 
@@ -171,7 +162,10 @@ def send_telegram(session, ad):
     amount = price_data.get("grossMinorAmount")
 
     if amount is not None:
-        price = f"{amount / 100:,.2f} {price_data.get('currencyCode', 'PLN')}"
+        price = (
+            f"{amount / 100:,.2f} "
+            f"{price_data.get('currencyCode', 'PLN')}"
+        )
     else:
         price = "Цена не указана"
 
@@ -200,8 +194,7 @@ def send_telegram(session, ad):
             data={
                 "chat_id": chat_id,
                 "text": text,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": False
+                "parse_mode": "HTML"
             },
             timeout=40
         )
@@ -226,36 +219,6 @@ def main():
 
     print(f"Новых объявлений: {len(new_ads)}")
 
-    if BASELINE_ONLY:
-        for ad in ads:
-            if ad.get("url"):
-                seen.add(ad["url"])
-
-        save_seen(seen)
-
-        print(
-            f"Базовый список сохранён: {len(seen)} объявлений. "
-            "Уведомления не отправлялись."
-        )
-
-        token = os.environ["TELEGRAM_BOT_TOKEN"]
-        chat_id = os.environ["TELEGRAM_CHAT_ID"]
-
-        response = requests.post(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data={
-                "chat_id": chat_id,
-                "text": (
-                    f"✅ Бот BidUSA готов!\n"
-                    f"Запомнил {len(ads)} объявлений.\n"
-                    "Теперь буду сообщать о новых."
-                )
-            },
-            timeout=30
-        )
-        response.raise_for_status()
-        return
-
     session = requests.Session()
 
     for ad in new_ads:
@@ -264,7 +227,7 @@ def main():
         save_seen(seen)
         print(f"Отправлено: {ad.get('title', ad['url'])}")
 
-    print(f"Готово. Всего сохранено: {len(seen)}")
+    print(f"Проверка завершена. Всего сохранено: {len(seen)}")
 
 
 if __name__ == "__main__":
