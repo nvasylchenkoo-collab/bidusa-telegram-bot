@@ -1,6 +1,7 @@
 
 import requests
 import json
+from bs4 import BeautifulSoup
 
 URL = "https://bidusa.otomoto.pl/inventory"
 
@@ -17,66 +18,52 @@ response = requests.get(URL, headers=headers, timeout=40)
 print("HTTP:", response.status_code)
 response.raise_for_status()
 
-from bs4 import BeautifulSoup
-
 soup = BeautifulSoup(response.text, "html.parser")
 script = soup.find("script", id="__NEXT_DATA__")
-
-if not script:
-    raise RuntimeError("NEXT_DATA not found")
-
 data = json.loads(script.string or script.get_text())
 
-found = []
+page_props = data["props"]["pageProps"]
+state = page_props["urqlState"]
 
-def walk(obj, path="$"):
-    if isinstance(obj, dict):
-        # Ищем объекты с URL объявления.
-        text = json.dumps(obj, ensure_ascii=False)
+print("\nPAGE PROPS KEYS:")
+print(list(page_props.keys()))
 
-        if "/oferta/" in text:
-            keys = list(obj.keys())
+print("\nURQL ENTRIES:")
 
-            url_keys = [
-                key for key, value in obj.items()
-                if isinstance(value, str) and "/oferta/" in value
-            ]
+for key, entry in state.items():
+    if not isinstance(entry, dict):
+        continue
 
-            if url_keys:
-                found.append((path, keys, url_keys, obj))
+    result = entry.get("data")
 
-        for key, value in obj.items():
-            walk(value, path + "." + str(key))
+    if not isinstance(result, dict):
+        continue
 
-    elif isinstance(obj, list):
-        if len(obj) >= 5:
-            print(
-                "ARRAY:",
-                path,
-                "| LENGTH:",
-                len(obj)
-            )
+    published = result.get("publishedAds")
 
-        for index, value in enumerate(obj):
-            walk(value, path + f"[{index}]")
+    if not isinstance(published, dict):
+        continue
 
+    ads = published.get("ads", [])
 
-walk(data)
+    print("\nCACHE KEY:", key)
+    print("HAS NEXT:", entry.get("hasNext"))
+    print("PUBLISHED ADS KEYS:", list(published.keys()))
+    print("ADS COUNT:", len(ads))
 
-print("\nOBJECTS WITH LISTING URLS:", len(found))
+    if ads:
+        print("\nFIRST AD:")
+        print(json.dumps(ads[0], ensure_ascii=False)[:2500])
 
-for path, keys, url_keys, obj in found[:12]:
-    print("\nPATH:", path)
-    print("KEYS:", keys[:40])
-    print("URL FIELDS:", url_keys)
+        print("\nLAST AD:")
+        print(json.dumps(ads[-1], ensure_ascii=False)[:1500])
 
-    for key in url_keys:
-        print("URL:", obj[key])
+    print("\nOTHER PAGINATION DATA:")
+    for k, v in published.items():
+        if k != "ads":
+            print(k, "=", str(v)[:1000])
 
-    print(
-        "OBJECT PREVIEW:",
-        json.dumps(obj, ensure_ascii=False)[:1200]
-    )
+    print("\nEND OF FOUND DATA")
 
-print("\nDIAGNOSTIC FINISHED")
+print("\nDONE")
 
