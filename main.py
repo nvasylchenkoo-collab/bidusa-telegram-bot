@@ -1,22 +1,25 @@
 
 import os
+import re
 import json
 import time
 import requests
 
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import urljoin, urlparse, urlunparse, parse_qs
 
 BASE_URL = "https://bidusa.otomoto.pl/inventory"
+SEEN_FILE = "seen.json"
 
 BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
-SEEN_FILE = "seen.json"
-
-# Первый успешный запуск только запоминает объявления.
-# После него поменяем True на False.
+# Оставляем True, пока не проверим полный сбор каталога.
 BASELINE_ONLY = True
+
+# Защита от бесконечного обхода.
+MAX_PAGES = 200
+EMPTY_PAGES_TO_STOP = 2
 
 HEADERS = {
     "User-Agent": (
@@ -26,7 +29,7 @@ HEADERS = {
     ),
     "Accept": (
         "text/html,application/xhtml+xml,"
-        "application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+        "application/xml;q=0.9,*/*;q=0.8"
     ),
     "Accept-Language": "pl-PL,pl;q=0.9,en-US;q=0.8",
     "Referer": "https://www.otomoto.pl/",
@@ -67,38 +70,48 @@ def load_seen():
 
 def save_seen(seen):
     with open(SEEN_FILE, "w", encoding="utf-8") as file:
-        json.dump(sorted(seen), file, ensure_ascii=False, indent=2)
+        json.dump(
+            sorted(seen),
+            file,
+            ensure_ascii=False,
+            indent=2,
+        )
 
 
 def clean_url(url):
     parsed = urlparse(url)
-    return urlunparse(
-        (parsed.scheme, parsed.netloc, parsed.path, "", "", "")
-    )
+
+    return urlunparse((
+        parsed.scheme,
+        parsed.netloc,
+        parsed.path,
+        "",
+        "",
+        "",
+    ))
 
 
-def get_page(page_number):
+def get_page(session, page_number):
     params = {}
 
     if page_number > 1:
         params["page"] = page_number
 
-    response = requests.get(
+    response = session.get(
         BASE_URL,
-        headers=HEADERS,
         params=params,
-        timeout=40,
+        timeout=45,
     )
 
     print(
-        f"Page {page_number}: HTTP {response.status_code} "
-        f"URL: {response.url}"
+        f"PAGE {page_number}: "
+        f"HTTP {response.status_code} | {response.url}"
     )
 
     if response.status_code == 403:
         raise RuntimeError(
             "OTOMOTO returned HTTP 403. "
-            "The site is blocking requests from GitHub Actions."
+            "The site is blocking GitHub Actions."
         )
 
     response.raise_for_status()
@@ -106,10 +119,54 @@ def get_page(page_number):
     return BeautifulSoup(response.text, "html.parser")
 
 
+def detect_last_page(soup):
+    pages = [1]
+
+    # Ищем номера страниц в ссылках пагинации.
+    for link in soup.select("a[href]"):
+        href = link.get("href", "")
+        absolute_url = urljoin(BASE_URL, href)
+
+        values = parse_qs(urlparse(absolute_url).query)
+
+        for key in ("page", "pageNumber", "page_number"):
+            for value in values.get(key, []):
+                if value.isdigit():
+                    number = int(value)
+
+                    if 1 <= number <= MAX_PAGES:
+                        pages.append(number)
+
+        # Иногда номер страницы находится прямо в тексте.
+        text = link.get_text(" ", strip=True)
+
+        if text.isdigit():
+            number = int(text)
+
+            if 1 <= number <= MAX_PAGES:
+                pages.append(number)
+
+    # Ищем номера страниц в кнопках.
+    for button in soup.select("button"):
+        text = button.get_text(" ", strip=True)
+
+        if text.isdigit():
+            number = int(text)
+
+            if 1 <= number <= MAX_PAGES:
+                pages.append(number)
+
+    return max(pages)
+
+
 def extract_ads(soup):
     ads = {}
 
-    for link in soup.select('a[href*="/oferta/"]'):
+    links = soup.select('a[href*="/oferta/"]')
+
+    print("Listing links found in HTML:", len(links))
+
+    for link in links:
         href = link.get("href")
 
         if not href:
@@ -120,10 +177,10 @@ def extract_ads(soup):
         if "/oferta/" not in url:
             continue
 
-        # Поднимаемся по HTML, чтобы найти карточку автомобиля.
+        # Находим карточку объявления.
         card = link
 
-        for _ in range(7):
+        for _ in range(8):
             parent = card.parent
 
             if not parent:
@@ -131,7 +188,7 @@ def extract_ads(soup):
 
             text = parent.get_text(" ", strip=True)
 
-            if len(text) > 30 and len(text) < 2500:
+            if 30 <= len(text) <= 3000:
                 card = parent
 
                 if "PLN" in text or "zł" in text:
@@ -148,7 +205,11 @@ def extract_ads(soup):
         )
 
         if not title:
-            title = description.split("\n")[0] if description else "Nowe ogłoszenie"
+            title = (
+                description.split("\n")[0]
+                if description
+                else "Nowe ogłoszenie"
+            )
 
         image = None
         img = card.find("img")
@@ -160,10 +221,13 @@ def extract_ads(soup):
                 or img.get("data-original")
             )
 
-            if not image:
-                srcset = img.get("srcset")
-                if srcset:
-                    image = srcset.split(",")[0].strip().split(" ")[0]
+            if not image and img.get("srcset"):
+                image = (
+                    img["srcset"]
+                    .split(",")[0]
+                    .strip()
+                    .split(" ")[0]
+                )
 
             if image:
                 image = urljoin(BASE_URL, image)
@@ -175,31 +239,82 @@ def extract_ads(soup):
             "image": image,
         }
 
-        if url not in ads or len(title) > len(ads[url]["title"]):
+        if (
+            url not in ads
+            or len(title) > len(ads[url]["title"])
+        ):
             ads[url] = ad
 
     return ads
 
 
 def get_all_ads():
-    all_ads = {}
+    session = requests.Session()
+    session.headers.update(HEADERS)
 
-    # На сайте обнаружены страницы 1–4.
-    for page_number in range(1, 5):
-        soup = get_page(page_number)
+    all_ads = {}
+    empty_pages = 0
+
+    # Сначала определяем количество страниц.
+    first_page = get_page(session, 1)
+    last_page = detect_last_page(first_page)
+
+    print("Detected last page:", last_page)
+
+    # Проверяем первую страницу.
+    first_ads = extract_ads(first_page)
+    all_ads.update(first_ads)
+
+    print("Unique listings after page 1:", len(all_ads))
+
+    if first_ads:
+        empty_pages = 0
+    else:
+        empty_pages += 1
+
+    page_number = 2
+
+    while page_number <= MAX_PAGES:
+        # Не останавливаемся раньше обнаруженной последней страницы.
+        if page_number > last_page and empty_pages >= EMPTY_PAGES_TO_STOP:
+            break
+
+        soup = get_page(session, page_number)
         page_ads = extract_ads(soup)
 
-        print(f"Page {page_number}: found {len(page_ads)} ads")
-
+        old_count = len(all_ads)
         all_ads.update(page_ads)
+        new_count = len(all_ads) - old_count
+
+        print(
+            f"Page {page_number}: "
+            f"{len(page_ads)} links, "
+            f"{new_count} new unique listings, "
+            f"{len(all_ads)} total"
+        )
+
+        if new_count == 0:
+            empty_pages += 1
+        else:
+            empty_pages = 0
+
+        # Если дошли дальше обнаруженной последней страницы
+        # и две страницы подряд не дали новых объявлений — стоп.
+        if (
+            page_number >= last_page
+            and empty_pages >= EMPTY_PAGES_TO_STOP
+        ):
+            break
+
+        page_number += 1
         time.sleep(2)
 
-    print("TOTAL UNIQUE ADS:", len(all_ads))
+    session.close()
+
+    print("TOTAL UNIQUE LISTINGS:", len(all_ads))
 
     if not all_ads:
-        raise RuntimeError(
-            "No listings found. OTOMOTO page structure may have changed."
-        )
+        raise RuntimeError("No listings found.")
 
     return all_ads
 
@@ -208,14 +323,16 @@ def main():
     all_ads = get_all_ads()
     seen = load_seen()
 
+    print("Previously saved listings:", len(seen))
+
     if BASELINE_ONLY:
         seen.update(all_ads.keys())
         save_seen(seen)
 
         send_telegram(
-            "База BidUSA обновлена! 🚗\n"
+            "База BidUSA обновлена! 🚗\n\n"
             f"Найдено сейчас: {len(all_ads)} объявлений.\n"
-            f"Всего запомнено: {len(seen)}.\n"
+            f"Всего запомнено: {len(seen)}.\n\n"
             "Старые объявления повторно отправляться не будут."
         )
 
@@ -223,11 +340,12 @@ def main():
         return
 
     new_ads = [
-        ad for url, ad in all_ads.items()
+        ad
+        for url, ad in all_ads.items()
         if url not in seen
     ]
 
-    print("NEW ADS:", len(new_ads))
+    print("NEW LISTINGS:", len(new_ads))
 
     for ad in new_ads:
         message = (
@@ -242,12 +360,14 @@ def main():
                 send_telegram(message, ad["image"])
             else:
                 send_telegram(message)
+
         except Exception as error:
             print("Photo sending failed:", error)
             send_telegram(message)
 
         seen.add(ad["url"])
         save_seen(seen)
+
         time.sleep(1)
 
     print("CHECK FINISHED")
