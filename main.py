@@ -3,60 +3,108 @@ import requests
 import json
 from bs4 import BeautifulSoup
 
-url = "https://bidusa.otomoto.pl/inventory"
+URL = "https://bidusa.otomoto.pl/inventory"
 
-headers = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept-Language": "pl-PL,pl;q=0.9,en-US;q=0.8",
 }
 
-response = requests.get(url, headers=headers, timeout=40)
-print("HTTP:", response.status_code)
-response.raise_for_status()
 
-soup = BeautifulSoup(response.text, "html.parser")
-script = soup.find("script", id="__NEXT_DATA__")
-root = json.loads(script.string or script.get_text())
+def main():
+    response = requests.get(
+        URL,
+        headers=HEADERS,
+        timeout=40
+    )
 
-props = root["props"]["pageProps"]
+    print("HTTP:", response.status_code)
+    response.raise_for_status()
 
-print("\nINVENTORY TYPE:", type(props.get("inventory")).__name__)
-print("INVENTORY:", str(props.get("inventory"))[:2000])
+    soup = BeautifulSoup(response.text, "html.parser")
+    script = soup.find("script", id="__NEXT_DATA__")
 
-state = props.get("urqlState", {})
-print("\nURQL TYPE:", type(state).__name__)
-print("URQL ENTRIES:", len(state))
+    if not script:
+        raise RuntimeError("NEXT_DATA not found")
 
-for key, entry in state.items():
-    if not isinstance(entry, dict):
-        continue
+    root = json.loads(script.string or script.get_text())
 
-    raw = entry.get("data")
+    props = root["props"]["pageProps"]
+    state = props.get("urqlState", {})
 
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except Exception:
+    print("\nINVENTORY:", props.get("inventory"))
+    print("URQL ENTRIES:", len(state))
+
+    found = False
+
+    for key, entry in state.items():
+        if not isinstance(entry, dict):
             continue
 
-    if not isinstance(raw, dict):
-        continue
+        raw = entry.get("data")
 
-    published = raw.get("publishedAds")
+        if isinstance(raw, str):
+            try:
+                raw = json.loads(raw)
+            except Exception:
+                continue
 
-    if not isinstance(published, dict):
-        continue
+        if not isinstance(raw, dict):
+            continue
 
-    ads = published.get("ads", [])
+        published = raw.get("publishedAds")
 
-    print("\nFOUND ADS!")
-    print("CACHE KEY:", key)
-    print("HAS NEXT:", entry.get("hasNext"))
-    print("PUBLISHED KEYS:", list(published.keys()))
-    print("ADS COUNT:", len(ads))
+        if not isinstance(published, dict):
+            continue
 
-    if ads:
-        print("FIRST AD:", json.dumps(ads[0], ensure_ascii=False)[:1500])
-        print("LAST AD:", json.dumps(ads[-1], ensure_ascii=False)[:1000])
+        found = True
+        ads = published.get("ads", [])
 
-print("\nFINISHED")
+        print("\n========== FOUND ADS ==========")
+        print("CACHE KEY:", key)
+        print("HAS NEXT:", entry.get("hasNext"))
+        print("TOTAL:", published.get("total"))
+
+        print(
+            "PAGE INFO:",
+            json.dumps(
+                published.get("pageInfo"),
+                ensure_ascii=False,
+                indent=2
+            )
+        )
+
+        print("ADS COUNT:", len(ads))
+
+        if ads:
+            print("\nFIRST AD:")
+            print(
+                json.dumps(
+                    ads[0],
+                    ensure_ascii=False,
+                    indent=2
+                )[:2500]
+            )
+
+            print("\nLAST AD:")
+            print(
+                json.dumps(
+                    ads[-1],
+                    ensure_ascii=False,
+                    indent=2
+                )[:1500]
+            )
+
+    if not found:
+        print("PUBLISHED ADS NOT FOUND")
+
+    print("\nDIAGNOSTIC FINISHED")
+
+
+if __name__ == "__main__":
+    main()
 
