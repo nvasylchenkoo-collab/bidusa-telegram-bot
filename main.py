@@ -1,10 +1,6 @@
 
 import requests
-import re
 import json
-
-from bs4 import BeautifulSoup
-from urllib.parse import urljoin
 
 URL = "https://bidusa.otomoto.pl/inventory"
 
@@ -18,76 +14,69 @@ headers = {
 }
 
 response = requests.get(URL, headers=headers, timeout=40)
-
 print("HTTP:", response.status_code)
-
 response.raise_for_status()
 
+from bs4 import BeautifulSoup
+
 soup = BeautifulSoup(response.text, "html.parser")
+script = soup.find("script", id="__NEXT_DATA__")
 
-print("\nHTML listing links:",
-      len(set(
-          urljoin(URL, a.get("href"))
-          for a in soup.select('a[href*="/oferta/"]')
-          if a.get("href")
-      )))
+if not script:
+    raise RuntimeError("NEXT_DATA not found")
 
-scripts = soup.find_all("script")
+data = json.loads(script.string or script.get_text())
 
-print("\nTOTAL SCRIPTS:", len(scripts))
+found = []
 
-for script in scripts:
-    script_id = script.get("id", "")
-    content = script.string or script.get_text()
+def walk(obj, path="$"):
+    if isinstance(obj, dict):
+        # Ищем объекты с URL объявления.
+        text = json.dumps(obj, ensure_ascii=False)
 
-    if not content:
-        continue
+        if "/oferta/" in text:
+            keys = list(obj.keys())
 
-    if "__NEXT_DATA__" in script_id or script_id == "__NEXT_DATA__":
-        print("\nFOUND NEXT DATA")
-        print("Script ID:", script_id)
-        print("Script size:", len(content))
+            url_keys = [
+                key for key, value in obj.items()
+                if isinstance(value, str) and "/oferta/" in value
+            ]
 
-        try:
-            data = json.loads(content)
+            if url_keys:
+                found.append((path, keys, url_keys, obj))
 
-            text = json.dumps(data, ensure_ascii=False)
+        for key, value in obj.items():
+            walk(value, path + "." + str(key))
 
-            links = set(re.findall(
-                r'https?://[^" ]+/oferta/[^" ]+|/[^" ]*/oferta/[^" ]+',
-                text
-            ))
+    elif isinstance(obj, list):
+        if len(obj) >= 5:
+            print(
+                "ARRAY:",
+                path,
+                "| LENGTH:",
+                len(obj)
+            )
 
-            print("Listing URLs in NEXT DATA:", len(links))
+        for index, value in enumerate(obj):
+            walk(value, path + f"[{index}]")
 
-            for link in list(links)[:15]:
-                print(link)
 
-            for word in [
-                "totalCount",
-                "pageCount",
-                "total",
-                "pagination",
-                "advertisements",
-                "vehicles",
-                "offers"
-            ]:
-                print(
-                    f"{word}:",
-                    text.find(word)
-                )
+walk(data)
 
-        except Exception as error:
-            print("JSON parsing error:", error)
+print("\nOBJECTS WITH LISTING URLS:", len(found))
 
-    elif "/oferta/" in content or "inventory" in content.lower():
-        print(
-            "\nOTHER SCRIPT:",
-            script_id,
-            "SIZE:",
-            len(content),
-            "LISTING REFERENCES:",
-            content.count("/oferta/")
-        )
+for path, keys, url_keys, obj in found[:12]:
+    print("\nPATH:", path)
+    print("KEYS:", keys[:40])
+    print("URL FIELDS:", url_keys)
+
+    for key in url_keys:
+        print("URL:", obj[key])
+
+    print(
+        "OBJECT PREVIEW:",
+        json.dumps(obj, ensure_ascii=False)[:1200]
+    )
 
 print("\nDIAGNOSTIC FINISHED")
+
