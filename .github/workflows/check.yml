@@ -23,7 +23,9 @@ jobs:
           python-version: "3.12"
 
       - name: Install libraries
-        run: pip install -r requirements.txt
+        run: |
+          pip install -r requirements.txt
+          playwright install --with-deps chromium
 
       - name: Check BidUSA listings
         env:
